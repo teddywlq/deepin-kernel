@@ -14,11 +14,19 @@
 #include <linux/err.h>
 #include <linux/user_namespace.h>
 #include <linux/nsproxy.h>
+#include <linux/once.h>
+#include <linux/random.h>
+#include <linux/siphash.h>
+#include <linux/xarray.h>
 #include <keys/keyring-type.h>
 #include <keys/user-type.h>
 #include <linux/assoc_array_priv.h>
 #include <linux/uaccess.h>
 #include <net/net_namespace.h>
+#ifdef CONFIG_KEYP
+#include <asm/haoc/iee-key.h>
+#include <asm/haoc/iee-access.h>
+#endif
 #include "internal.h"
 
 /*
@@ -33,20 +41,163 @@
  */
 #define KEYRING_PTR_SUBTYPE	0x2UL
 
+/* IDs live while a published key or an in-flight edit references them. */
+struct key_index_identity {
+	struct rcu_head		rcu;
+	refcount_t		usage;
+	u64			id;
+};
+
+struct keyring_index {
+	struct rcu_head		rcu;
+	struct keyring_index_key key;
+	struct key_index_identity *type;
+	struct key_index_identity *domain;
+	struct key		*object;
+	u64			type_id;
+	u64			domain_id;
+};
+
+static DEFINE_XARRAY(key_index_identities);
+static DEFINE_XARRAY(key_indexes);
+static DEFINE_MUTEX(key_index_identity_lock);
+static atomic64_t key_index_next_id;
+static struct key_tag default_domain_tag = { .usage = REFCOUNT_INIT(1), };
+
+static struct key_index_identity *key_index_identity_get(const void *owner)
+{
+	struct key_index_identity *identity, *candidate;
+
+	mutex_lock(&key_index_identity_lock);
+	identity = xa_load(&key_index_identities, (unsigned long)owner);
+	if (identity) {
+		refcount_inc(&identity->usage);
+		mutex_unlock(&key_index_identity_lock);
+		return identity;
+	}
+	mutex_unlock(&key_index_identity_lock);
+
+	candidate = kmalloc(sizeof(*candidate), GFP_KERNEL);
+	if (!candidate)
+		return ERR_PTR(-ENOMEM);
+
+	refcount_set(&candidate->usage, 1);
+	do {
+		candidate->id = atomic64_inc_return(&key_index_next_id);
+	} while (WARN_ON_ONCE(!candidate->id));
+
+	mutex_lock(&key_index_identity_lock);
+	identity = xa_load(&key_index_identities, (unsigned long)owner);
+	if (identity) {
+		refcount_inc(&identity->usage);
+		mutex_unlock(&key_index_identity_lock);
+		kfree(candidate);
+		return identity;
+	}
+
+	identity = xa_store(&key_index_identities, (unsigned long)owner,
+			    candidate, GFP_KERNEL);
+	mutex_unlock(&key_index_identity_lock);
+	if (xa_is_err(identity)) {
+		kfree(candidate);
+		return ERR_CAST(identity);
+	}
+	return candidate;
+}
+
+static void key_index_identity_put(struct key_index_identity *identity,
+				   const void *owner)
+{
+	bool free;
+
+	mutex_lock(&key_index_identity_lock);
+	free = refcount_dec_and_test(&identity->usage);
+	if (free)
+		xa_erase(&key_index_identities, (unsigned long)owner);
+	mutex_unlock(&key_index_identity_lock);
+	if (free)
+		kfree_rcu(identity, rcu);
+}
+
+static int keyring_index_init(struct keyring_index *index,
+			      const struct keyring_index_key *key)
+{
+	memset(index, 0, sizeof(*index));
+	index->key = *key;
+	key_set_index_key(&index->key);
+
+	index->type = key_index_identity_get(index->key.type);
+	if (IS_ERR(index->type))
+		return PTR_ERR(index->type);
+	index->domain = key_index_identity_get(index->key.domain_tag);
+	if (IS_ERR(index->domain)) {
+		key_index_identity_put(index->type, index->key.type);
+		return PTR_ERR(index->domain);
+	}
+	index->type_id = index->type->id;
+	index->domain_id = index->domain->id;
+	return 0;
+}
+
+static bool keyring_index_lookup(struct keyring_index *index,
+				 const struct keyring_index_key *key)
+{
+	memset(index, 0, sizeof(*index));
+	index->key = *key;
+	key_set_index_key(&index->key);
+
+	index->type = xa_load(&key_index_identities,
+			      (unsigned long)index->key.type);
+	index->domain = xa_load(&key_index_identities,
+				(unsigned long)index->key.domain_tag);
+	if (!index->type || !index->domain)
+		return false;
+	index->type_id = index->type->id;
+	index->domain_id = index->domain->id;
+	return true;
+}
+
+static void keyring_index_destroy(struct keyring_index *index)
+{
+	key_index_identity_put(index->domain, index->key.domain_tag);
+	key_index_identity_put(index->type, index->key.type);
+}
+
+static const struct keyring_index *keyring_ptr_to_index(const void *x)
+{
+	void *object = assoc_array_ptr_to_leaf(x);
+
+	return (void *)((unsigned long)object & ~KEYRING_PTR_SUBTYPE);
+}
+
 static inline bool keyring_ptr_is_keyring(const struct assoc_array_ptr *x)
 {
 	return (unsigned long)x & KEYRING_PTR_SUBTYPE;
 }
 static inline struct key *keyring_ptr_to_key(const struct assoc_array_ptr *x)
 {
-	void *object = assoc_array_ptr_to_leaf(x);
-	return (struct key *)((unsigned long)object & ~KEYRING_PTR_SUBTYPE);
+	return keyring_ptr_to_index(x)->object;
 }
+static struct keyring_index *keyring_key_to_index(const struct key *key)
+{
+	struct keyring_index *index;
+
+	rcu_read_lock();
+	index = xa_load(&key_indexes, (unsigned long)key);
+	rcu_read_unlock();
+	return index;
+}
+
 static inline void *keyring_key_to_ptr(struct key *key)
 {
+	struct keyring_index *index;
+
+	index = keyring_key_to_index(key);
+	if (WARN_ON_ONCE(!index))
+		return NULL;
 	if (key->type == &key_type_keyring)
-		return (void *)((unsigned long)key | KEYRING_PTR_SUBTYPE);
-	return key;
+		return (void *)((unsigned long)index | KEYRING_PTR_SUBTYPE);
+	return index;
 }
 
 static DEFINE_RWLOCK(keyring_name_lock);
@@ -112,7 +263,12 @@ static void keyring_publish_name(struct key *keyring)
 	    keyring->description[0] &&
 	    keyring->description[0] != '.') {
 		write_lock(&keyring_name_lock);
+#ifdef CONFIG_KEYP
+		list_add_tail(&(((struct key_struct *)(keyring->name_link.prev))->name_link),
+					&ns->keyring_name_list);
+#else
 		list_add_tail(&keyring->name_link, &ns->keyring_name_list);
+#endif
 		write_unlock(&keyring_name_lock);
 	}
 }
@@ -140,56 +296,33 @@ static void keyring_free_preparse(struct key_preparsed_payload *prep)
 static int keyring_instantiate(struct key *keyring,
 			       struct key_preparsed_payload *prep)
 {
+#ifdef CONFIG_KEYP
+	assoc_array_init(&((struct key_struct *)(keyring->name_link.prev))->keys);
+#else
 	assoc_array_init(&keyring->keys);
+#endif
 	/* make the keyring available by name if it has one */
 	keyring_publish_name(keyring);
 	return 0;
 }
 
 /*
- * Multiply 64-bits by 32-bits to 96-bits and fold back to 64-bit.  Ideally we'd
- * fold the carry back too, but that requires inline asm.
+ * Hash a key type, domain and description.  KEYCTL_READ exposes the tree's
+ * traversal order, so no part of the index may contain kernel addresses.
  */
-static u64 mult_64x32_and_fold(u64 x, u32 y)
-{
-	u64 hi = (u64)(u32)(x >> 32) * y;
-	u64 lo = (u64)(u32)(x) * y;
-	return lo + ((u64)(u32)hi << 32) + (u32)(hi >> 32);
-}
-
-/*
- * Hash a key type and description.
- */
-static void hash_key_type_and_desc(struct keyring_index_key *index_key)
+static void hash_key_type_and_desc(struct keyring_index *index)
 {
 	const unsigned level_shift = ASSOC_ARRAY_LEVEL_STEP;
 	const unsigned long fan_mask = ASSOC_ARRAY_FAN_MASK;
-	const char *description = index_key->description;
-	unsigned long hash, type;
-	u32 piece;
+	struct keyring_index_key *index_key = &index->key;
+	static siphash_key_t hash_key __read_mostly;
+	unsigned long hash;
 	u64 acc;
-	int n, desc_len = index_key->desc_len;
 
-	type = (unsigned long)index_key->type;
-	acc = mult_64x32_and_fold(type, desc_len + 13);
-	acc = mult_64x32_and_fold(acc, 9207);
-	piece = (unsigned long)index_key->domain_tag;
-	acc = mult_64x32_and_fold(acc, piece);
-	acc = mult_64x32_and_fold(acc, 9207);
-
-	for (;;) {
-		n = desc_len;
-		if (n <= 0)
-			break;
-		if (n > 4)
-			n = 4;
-		piece = 0;
-		memcpy(&piece, description, n);
-		description += n;
-		desc_len -= n;
-		acc = mult_64x32_and_fold(acc, piece);
-		acc = mult_64x32_and_fold(acc, 9207);
-	}
+	get_random_once(&hash_key, sizeof(hash_key));
+	acc = siphash(index_key->description, index_key->desc_len, &hash_key);
+	acc = siphash_3u64(index->type_id, index->domain_id, acc,
+			   &hash_key);
 
 	/* Fold the hash down to 32 bits if need be. */
 	hash = acc;
@@ -207,13 +340,25 @@ static void hash_key_type_and_desc(struct keyring_index_key *index_key)
 	index_key->hash = hash;
 }
 
+#ifdef CONFIG_KEYP
+void iee_key_set_index_key(struct keyring_index_key *index_key)
+{
+	struct keyring_index_key tmp = *index_key;
+
+	/* Finalise a private copy: the key's own index_key lives in
+	 * IEE-protected memory and has to be written through the IEE gate.
+	 */
+	key_set_index_key(&tmp);
+	iee_set_key_index_key(container_of(index_key, struct key, index_key), &tmp);
+}
+#endif
+
 /*
- * Finalise an index key to include a part of the description actually in the
- * index key, to set the domain tag and to calculate the hash.
+ * Finalise the public index key.  The private index and its hash are created
+ * when a key or associative-array edit is published.
  */
 void key_set_index_key(struct keyring_index_key *index_key)
 {
-	static struct key_tag default_domain_tag = { .usage = REFCOUNT_INIT(1), };
 	size_t n = min_t(size_t, index_key->desc_len, sizeof(index_key->desc));
 
 	memcpy(index_key->desc, index_key->description, n);
@@ -224,8 +369,54 @@ void key_set_index_key(struct keyring_index_key *index_key)
 		else
 			index_key->domain_tag = &default_domain_tag;
 	}
+}
 
-	hash_key_type_and_desc(index_key);
+int key_alloc_index_key(struct key *key)
+{
+	struct keyring_index *index;
+#ifdef CONFIG_KEYP
+	struct keyring_index_key public;
+#endif
+	int ret;
+
+	index = kmalloc(sizeof(*index), GFP_KERNEL);
+	if (!index)
+		return -ENOMEM;
+	ret = keyring_index_init(index, &key->index_key);
+	if (ret < 0)
+		goto error_free;
+	hash_key_type_and_desc(index);
+	index->object = key;
+
+#ifdef CONFIG_KEYP
+	public = key->index_key;
+	public.hash = index->key.hash;
+	iee_set_key_index_key(key, &public);
+#else
+	key->index_key.hash = index->key.hash;
+#endif
+	ret = xa_err(xa_store(&key_indexes, (unsigned long)key, index,
+			      GFP_KERNEL));
+	if (ret < 0)
+		goto error_destroy;
+	return 0;
+
+error_destroy:
+	keyring_index_destroy(index);
+error_free:
+	kfree(index);
+	return ret;
+}
+
+void key_free_index_key(struct key *key)
+{
+	struct keyring_index *index;
+
+	index = xa_erase(&key_indexes, (unsigned long)key);
+	if (!index)
+		return;
+	keyring_index_destroy(index);
+	kfree_rcu(index, rcu);
 }
 
 /**
@@ -263,15 +454,20 @@ void key_remove_domain(struct key_tag *domain_tag)
 /*
  * Build the next index key chunk.
  *
+ * The hash and inline description are followed by the 64-bit type and domain
+ * IDs, low word first, and then by the rest of the description.
  * We return it one word-sized chunk at a time.
  */
 static unsigned long keyring_get_key_chunk(const void *data, int level)
 {
-	const struct keyring_index_key *index_key = data;
+	const unsigned int id_chunks = sizeof(u64) / sizeof(unsigned long);
+	const struct keyring_index *index = data;
+	const struct keyring_index_key *index_key = &index->key;
+	int desc_len = index_key->desc_len;
 	unsigned long chunk = 0;
-	const u8 *d;
-	int desc_len = index_key->desc_len, n = sizeof(chunk);
+	int n = sizeof(chunk);
 	unsigned int offset;
+	const u8 *d;
 
 	level /= ASSOC_ARRAY_KEY_CHUNK_SIZE;
 	switch (level) {
@@ -279,45 +475,48 @@ static unsigned long keyring_get_key_chunk(const void *data, int level)
 		return index_key->hash;
 	case 1:
 		return index_key->x;
-	case 2:
-		return (unsigned long)index_key->type;
-	case 3:
-		return (unsigned long)index_key->domain_tag;
-	default:
-		level -= 4;
-		offset = sizeof(index_key->desc) + level * sizeof(long);
-		if (desc_len <= offset)
-			return 0;
-
-		d = index_key->description + offset;
-		desc_len -= offset;
-		if (desc_len > n)
-			desc_len = n;
-		d += desc_len;
-		do {
-			chunk <<= 8;
-			chunk |= *--d;
-		} while (--desc_len > 0);
-		return chunk;
 	}
+
+	level -= 2;
+	if (level < id_chunks)
+		return index->type_id >> (level * ASSOC_ARRAY_KEY_CHUNK_SIZE);
+	level -= id_chunks;
+	if (level < id_chunks)
+		return index->domain_id >> (level * ASSOC_ARRAY_KEY_CHUNK_SIZE);
+	level -= id_chunks;
+
+	offset = sizeof(index_key->desc) + level * sizeof(long);
+	if (desc_len <= offset)
+		return 0;
+
+	d = index_key->description + offset;
+	desc_len -= offset;
+	if (desc_len > n)
+		desc_len = n;
+	d += desc_len;
+	do {
+		chunk <<= 8;
+		chunk |= *--d;
+	} while (--desc_len > 0);
+	return chunk;
 }
 
 static unsigned long keyring_get_object_key_chunk(const void *object, int level)
 {
-	const struct key *key = keyring_ptr_to_key(object);
-	return keyring_get_key_chunk(&key->index_key, level);
+	return keyring_get_key_chunk(keyring_ptr_to_index(object), level);
 }
 
 static bool keyring_compare_object(const void *object, const void *data)
 {
-	const struct keyring_index_key *index_key = data;
-	const struct key *key = keyring_ptr_to_key(object);
+	const struct keyring_index *index_a = keyring_ptr_to_index(object);
+	const struct keyring_index *index_b = data;
+	const struct keyring_index_key *a = &index_a->key;
+	const struct keyring_index_key *b = &index_b->key;
 
-	return key->index_key.type == index_key->type &&
-		key->index_key.domain_tag == index_key->domain_tag &&
-		key->index_key.desc_len == index_key->desc_len &&
-		memcmp(key->index_key.description, index_key->description,
-		       index_key->desc_len) == 0;
+	return a->type == b->type &&
+		a->domain_tag == b->domain_tag &&
+		a->desc_len == b->desc_len &&
+		memcmp(a->description, b->description, b->desc_len) == 0;
 }
 
 /*
@@ -326,11 +525,13 @@ static bool keyring_compare_object(const void *object, const void *data)
  */
 static int keyring_diff_objects(const void *object, const void *data)
 {
-	const struct key *key_a = keyring_ptr_to_key(object);
-	const struct keyring_index_key *a = &key_a->index_key;
-	const struct keyring_index_key *b = data;
+	const struct keyring_index *index_a = keyring_ptr_to_index(object);
+	const struct keyring_index *index_b = data;
+	const struct keyring_index_key *a = &index_a->key;
+	const struct keyring_index_key *b = &index_b->key;
 	unsigned long seg_a, seg_b;
 	int level, i;
+	u64 diff;
 
 	level = 0;
 	seg_a = a->hash;
@@ -339,28 +540,22 @@ static int keyring_diff_objects(const void *object, const void *data)
 		goto differ;
 	level += ASSOC_ARRAY_KEY_CHUNK_SIZE / 8;
 
-	/* The number of bits contributed by the hash is controlled by a
-	 * constant in the assoc_array headers.  Everything else thereafter we
-	 * can deal with as being machine word-size dependent.
-	 */
+	/* The inline description contributes one machine-word-sized chunk. */
 	seg_a = a->x;
 	seg_b = b->x;
 	if ((seg_a ^ seg_b) != 0)
 		goto differ;
 	level += sizeof(unsigned long);
 
-	/* The next bit may not work on big endian */
-	seg_a = (unsigned long)a->type;
-	seg_b = (unsigned long)b->type;
-	if ((seg_a ^ seg_b) != 0)
-		goto differ;
-	level += sizeof(unsigned long);
+	diff = index_a->type_id ^ index_b->type_id;
+	if (diff)
+		return level * 8 + __ffs64(diff);
+	level += sizeof(u64);
 
-	seg_a = (unsigned long)a->domain_tag;
-	seg_b = (unsigned long)b->domain_tag;
-	if ((seg_a ^ seg_b) != 0)
-		goto differ;
-	level += sizeof(unsigned long);
+	diff = index_a->domain_id ^ index_b->domain_id;
+	if (diff)
+		return level * 8 + __ffs64(diff);
+	level += sizeof(u64);
 
 	i = sizeof(a->desc);
 	if (a->desc_len <= i)
@@ -416,9 +611,15 @@ static void keyring_destroy(struct key *keyring)
 	if (keyring->description) {
 		write_lock(&keyring_name_lock);
 
+#ifdef CONFIG_KEYP
+		if (((struct key_struct *)(keyring->name_link.prev))->name_link.next != NULL &&
+			!list_empty(&(((struct key_struct *)(keyring->name_link.prev))->name_link)))
+			list_del(&(((struct key_struct *)(keyring->name_link.prev))->name_link));
+#else
 		if (keyring->name_link.next != NULL &&
 		    !list_empty(&keyring->name_link))
 			list_del(&keyring->name_link);
+#endif
 
 		write_unlock(&keyring_name_lock);
 	}
@@ -430,7 +631,12 @@ static void keyring_destroy(struct key *keyring)
 		kfree(keyres);
 	}
 
+#ifdef CONFIG_KEYP
+	assoc_array_destroy(&((struct key_struct *)(keyring->name_link.prev))->keys,
+				&keyring_assoc_array_ops);
+#else
 	assoc_array_destroy(&keyring->keys, &keyring_assoc_array_ops);
+#endif
 }
 
 /*
@@ -444,8 +650,14 @@ static void keyring_describe(const struct key *keyring, struct seq_file *m)
 		seq_puts(m, "[anon]");
 
 	if (key_is_positive(keyring)) {
+#ifdef CONFIG_KEYP
+		if (((struct key_struct *)(keyring->name_link.prev))->keys.nr_leaves_on_tree != 0)
+			seq_printf(m, ": %lu", ((struct key_struct *)(keyring->name_link.prev))->
+					keys.nr_leaves_on_tree);
+#else
 		if (keyring->keys.nr_leaves_on_tree != 0)
 			seq_printf(m, ": %lu", keyring->keys.nr_leaves_on_tree);
+#endif
 		else
 			seq_puts(m, ": empty");
 	}
@@ -496,8 +708,13 @@ static long keyring_read(const struct key *keyring,
 		ctx.buffer = (key_serial_t *)buffer;
 		ctx.buflen = buflen;
 		ctx.count = 0;
+#ifdef CONFIG_KEYP
+		ret = assoc_array_iterate(&((struct key_struct *)(keyring->name_link.prev))->keys,
+					  keyring_read_iterator, &ctx);
+#else
 		ret = assoc_array_iterate(&keyring->keys,
 					  keyring_read_iterator, &ctx);
+#endif
 		if (ret < 0) {
 			kleave(" = %ld [iterate]", ret);
 			return ret;
@@ -505,7 +722,12 @@ static long keyring_read(const struct key *keyring,
 	}
 
 	/* Return the size of the buffer needed */
+#ifdef CONFIG_KEYP
+	ret = ((struct key_struct *)(keyring->name_link.prev))->keys.nr_leaves_on_tree *
+				sizeof(key_serial_t);
+#else
 	ret = keyring->keys.nr_leaves_on_tree * sizeof(key_serial_t);
+#endif
 	if (ret <= buflen)
 		kleave("= %ld [ok]", ret);
 	else
@@ -588,6 +810,12 @@ static int keyring_search_iterator(const void *object, void *iterator_data)
 		return 0;
 	}
 
+	/* A key the caller did not ask for must not decide the result. */
+	if (!ctx->match_data.cmp(key, &ctx->match_data)) {
+		kleave(" = 0 [!match]");
+		return 0;
+	}
+
 	/* skip invalidated, revoked and expired keys */
 	if (ctx->flags & KEYRING_SEARCH_DO_STATE_CHECK) {
 		time64_t expiry = READ_ONCE(key->expiry);
@@ -605,12 +833,6 @@ static int keyring_search_iterator(const void *object, void *iterator_data)
 			kleave(" = %d [expire]", ctx->skipped_ret);
 			goto skipped;
 		}
-	}
-
-	/* keys that don't match */
-	if (!ctx->match_data.cmp(key, &ctx->match_data)) {
-		kleave(" = 0 [!match]");
-		return 0;
 	}
 
 	/* key must have search permissions */
@@ -650,12 +872,23 @@ static int search_keyring(struct key *keyring, struct keyring_search_context *ct
 	if (ctx->match_data.lookup_type == KEYRING_SEARCH_LOOKUP_DIRECT) {
 		const void *object;
 
+#ifdef CONFIG_KEYP
+		object = assoc_array_find(&((struct key_struct *)(keyring->name_link.prev))->keys,
+					  &keyring_assoc_array_ops,
+					  ctx->private_index_key);
+#else
 		object = assoc_array_find(&keyring->keys,
 					  &keyring_assoc_array_ops,
-					  &ctx->index_key);
+					  ctx->private_index_key);
+#endif
 		return object ? ctx->iterator(object, ctx) : 0;
 	}
+#ifdef CONFIG_KEYP
+	return assoc_array_iterate(&((struct key_struct *)(keyring->name_link.prev))->keys,
+				ctx->iterator, ctx);
+#else
 	return assoc_array_iterate(&keyring->keys, ctx->iterator, ctx);
+#endif
 }
 
 /*
@@ -686,14 +919,12 @@ static bool search_nested_keyrings(struct key *keyring,
 	BUG_ON((ctx->flags & STATE_CHECKS) == 0 ||
 	       (ctx->flags & STATE_CHECKS) == STATE_CHECKS);
 
-	if (ctx->index_key.description)
-		key_set_index_key(&ctx->index_key);
-
 	/* Check to see if this top-level keyring is what we are looking for
 	 * and whether it is valid or not.
 	 */
 	if (ctx->match_data.lookup_type == KEYRING_SEARCH_LOOKUP_ITERATE ||
-	    keyring_compare_object(keyring, &ctx->index_key)) {
+	    keyring_compare_object(keyring_key_to_ptr(keyring),
+				   ctx->private_index_key)) {
 		ctx->skipped_ret = 2;
 		switch (ctx->iterator(keyring_key_to_ptr(keyring), ctx)) {
 		case 1:
@@ -731,7 +962,11 @@ descend_to_keyring:
 	if (!(ctx->flags & KEYRING_SEARCH_RECURSE))
 		goto not_this_keyring;
 
+#ifdef CONFIG_KEYP
+	ptr = READ_ONCE(((struct key_struct *)(keyring->name_link.prev))->keys.root);
+#else
 	ptr = READ_ONCE(keyring->keys.root);
+#endif
 	if (!ptr)
 		goto not_this_keyring;
 
@@ -858,10 +1093,17 @@ found:
 	key = key_ref_to_ptr(ctx->result);
 	key_check(key);
 	if (!(ctx->flags & KEYRING_SEARCH_NO_UPDATE_TIME)) {
+#ifdef CONFIG_KEYP
+		iee_set_key_last_used_at(key, ctx->now);
+		iee_set_key_last_used_at(keyring, ctx->now);
+		while (sp > 0)
+			iee_set_key_last_used_at(stack[--sp].keyring, ctx->now);
+#else
 		key->last_used_at = ctx->now;
 		keyring->last_used_at = ctx->now;
 		while (sp > 0)
 			stack[--sp].keyring->last_used_at = ctx->now;
+#endif
 	}
 	kleave(" = true");
 	return true;
@@ -904,6 +1146,7 @@ found:
 key_ref_t keyring_search_rcu(key_ref_t keyring_ref,
 			     struct keyring_search_context *ctx)
 {
+	struct keyring_index private_index;
 	struct key *keyring;
 	long err;
 
@@ -923,9 +1166,19 @@ key_ref_t keyring_search_rcu(key_ref_t keyring_ref,
 			return ERR_PTR(err);
 	}
 
+	if (ctx->match_data.lookup_type == KEYRING_SEARCH_LOOKUP_DIRECT) {
+		if (!keyring_index_lookup(&private_index, &ctx->index_key))
+			return ctx->result;
+		hash_key_type_and_desc(&private_index);
+		ctx->private_index_key = &private_index;
+	} else {
+		ctx->private_index_key = NULL;
+	}
+
 	ctx->now = ktime_get_real_seconds();
 	if (search_nested_keyrings(keyring, ctx))
 		__key_get(key_ref_to_ptr(ctx->result));
+	ctx->private_index_key = NULL;
 	return ctx->result;
 }
 
@@ -947,7 +1200,6 @@ key_ref_t keyring_search(key_ref_t keyring,
 	struct keyring_search_context ctx = {
 		.index_key.type		= type,
 		.index_key.description	= description,
-		.index_key.desc_len	= strlen(description),
 		.cred			= current_cred(),
 		.match_data.cmp		= key_default_cmp,
 		.match_data.raw_data	= description,
@@ -955,7 +1207,13 @@ key_ref_t keyring_search(key_ref_t keyring,
 		.flags			= KEYRING_SEARCH_DO_STATE_CHECK,
 	};
 	key_ref_t key;
+	size_t desclen;
 	int ret;
+
+	desclen = strlen(description);
+	if (desclen >= KEY_MAX_DESC_SIZE)
+		return ERR_PTR(-EINVAL);
+	ctx.index_key.desc_len = desclen;
 
 	if (recurse)
 		ctx.flags |= KEYRING_SEARCH_RECURSE;
@@ -1058,7 +1316,11 @@ int keyring_restrict(key_ref_t keyring_ref, const char *type,
 		goto error;
 	}
 
+#ifdef CONFIG_KEYP
+	down_write(&KEY_SEM(keyring));
+#else
 	down_write(&keyring->sem);
+#endif
 	down_write(&keyring_serialise_restrict_sem);
 
 	if (keyring->restrict_link) {
@@ -1066,12 +1328,20 @@ int keyring_restrict(key_ref_t keyring_ref, const char *type,
 	} else if (keyring_detect_restriction_cycle(keyring, restrict_link)) {
 		ret = -EDEADLK;
 	} else {
+#ifdef CONFIG_KEYP
+		iee_set_key_restrict_link(keyring, restrict_link);
+#else
 		keyring->restrict_link = restrict_link;
+#endif
 		notify_key(keyring, NOTIFY_KEY_SETATTR, 0);
 	}
 
 	up_write(&keyring_serialise_restrict_sem);
+#ifdef CONFIG_KEYP
+	up_write(&KEY_SEM(keyring));
+#else
 	up_write(&keyring->sem);
+#endif
 
 	if (ret < 0) {
 		key_put(restrict_link->key);
@@ -1103,6 +1373,7 @@ EXPORT_SYMBOL(keyring_restrict);
 key_ref_t find_key_to_update(key_ref_t keyring_ref,
 			     const struct keyring_index_key *index_key)
 {
+	struct keyring_index private_index;
 	struct key *keyring, *key;
 	const void *object;
 
@@ -1112,9 +1383,16 @@ key_ref_t find_key_to_update(key_ref_t keyring_ref,
 	       keyring->serial, index_key->type->name, index_key->description);
 
 	guard(rcu)();
+	if (!keyring_index_lookup(&private_index, index_key))
+		return NULL;
+	hash_key_type_and_desc(&private_index);
+#ifdef CONFIG_KEYP
+	object = assoc_array_find(&((struct key_struct *)(keyring->name_link.prev))->keys,
+				&keyring_assoc_array_ops, &private_index);
+#else
 	object = assoc_array_find(&keyring->keys, &keyring_assoc_array_ops,
-				  index_key);
-
+				  &private_index);
+#endif
 	if (object)
 		goto found;
 
@@ -1157,8 +1435,15 @@ struct key *find_keyring_by_name(const char *name, bool uid_keyring)
 	/* Search this hash bucket for a keyring with a matching name that
 	 * grants Search permission and that hasn't been revoked
 	 */
+#ifdef CONFIG_KEYP
+	struct key_struct *key_struct;
+
+	list_for_each_entry(key_struct, &ns->keyring_name_list, name_link) {
+		keyring = key_struct->key;
+#else
 	list_for_each_entry(keyring, &ns->keyring_name_list, name_link) {
-		if (!kuid_has_mapping(ns, keyring->user->uid))
+#endif
+		if (!kuid_has_mapping(ns, keyring->uid))
 			continue;
 
 		if (test_bit(KEY_FLAG_REVOKED, &keyring->flags))
@@ -1180,9 +1465,15 @@ struct key *find_keyring_by_name(const char *name, bool uid_keyring)
 		/* we've got a match but we might end up racing with
 		 * key_cleanup() if the keyring is currently 'dead'
 		 * (ie. it has a zero usage count) */
+#ifdef CONFIG_KEYP
+		if (!iee_set_key_usage(keyring, 0, REFCOUNT_INC_NOT_ZERO))
+			continue;
+		iee_set_key_last_used_at(keyring, ktime_get_real_seconds());
+#else
 		if (!refcount_inc_not_zero(&keyring->usage))
 			continue;
 		keyring->last_used_at = ktime_get_real_seconds();
+#endif
 		goto out;
 	}
 
@@ -1229,8 +1520,15 @@ static int keyring_detect_cycle(struct key *A, struct key *B)
 					   KEYRING_SEARCH_DETECT_TOO_DEEP |
 					   KEYRING_SEARCH_RECURSE),
 	};
+	const struct keyring_index *index;
 
 	rcu_read_lock();
+	index = xa_load(&key_indexes, (unsigned long)A);
+	if (WARN_ON_ONCE(!index)) {
+		rcu_read_unlock();
+		return -ENOMEM;
+	}
+	ctx.private_index_key = index;
 	search_nested_keyrings(B, &ctx);
 	rcu_read_unlock();
 	return PTR_ERR(ctx.result) == -EAGAIN ? 0 : PTR_ERR(ctx.result);
@@ -1241,13 +1539,21 @@ static int keyring_detect_cycle(struct key *A, struct key *B)
  */
 int __key_link_lock(struct key *keyring,
 		    const struct keyring_index_key *index_key)
+#ifdef CONFIG_KEYP
+	__acquires(&KEY_SEM(keyring))
+#else
 	__acquires(&keyring->sem)
+#endif
 	__acquires(&keyring_serialise_link_lock)
 {
 	if (keyring->type != &key_type_keyring)
 		return -ENOTDIR;
 
+#ifdef CONFIG_KEYP
+	down_write(&KEY_SEM(keyring));
+#else
 	down_write(&keyring->sem);
+#endif
 
 	/* Serialise link/link calls to prevent parallel calls causing a cycle
 	 * when linking two keyring in opposite orders.
@@ -1263,8 +1569,13 @@ int __key_link_lock(struct key *keyring,
  */
 int __key_move_lock(struct key *l_keyring, struct key *u_keyring,
 		    const struct keyring_index_key *index_key)
+#ifdef CONFIG_KEYP
+	__acquires(&KEY_SEM(l_keyring))
+	__acquires(&KEY_SEM(u_keyring))
+#else
 	__acquires(&l_keyring->sem)
 	__acquires(&u_keyring->sem)
+#endif
 	__acquires(&keyring_serialise_link_lock)
 {
 	if (l_keyring->type != &key_type_keyring ||
@@ -1276,11 +1587,21 @@ int __key_move_lock(struct key *l_keyring, struct key *u_keyring,
 	 * move operation.
 	 */
 	if (l_keyring < u_keyring) {
+#ifdef CONFIG_KEYP
+		down_write(&KEY_SEM(l_keyring));
+		down_write_nested(&KEY_SEM(u_keyring), 1);
+#else
 		down_write(&l_keyring->sem);
 		down_write_nested(&u_keyring->sem, 1);
+#endif
 	} else {
+#ifdef CONFIG_KEYP
+		down_write(&KEY_SEM(u_keyring));
+		down_write_nested(&KEY_SEM(l_keyring), 1);
+#else
 		down_write(&u_keyring->sem);
 		down_write_nested(&l_keyring->sem, 1);
+#endif
 	}
 
 	/* Serialise link/link calls to prevent parallel calls causing a cycle
@@ -1295,10 +1616,22 @@ int __key_move_lock(struct key *l_keyring, struct key *u_keyring,
 /*
  * Preallocate memory so that a key can be linked into to a keyring.
  */
-int __key_link_begin(struct key *keyring,
-		     const struct keyring_index_key *index_key,
-		     struct assoc_array_edit **_edit)
+static void keyring_free_edit_index(struct assoc_array_edit *edit)
 {
+	struct keyring_index *index;
+
+	index = assoc_array_ptr_to_leaf(edit->leaf);
+	if (WARN_ON_ONCE(!index) || index->object)
+		return;
+	keyring_index_destroy(index);
+	kfree(index);
+}
+
+int __key_link_begin(struct key *keyring, struct key *key,
+			     const struct keyring_index_key *index_key,
+			     struct assoc_array_edit **_edit)
+{
+	struct keyring_index *private_index;
 	struct assoc_array_edit *edit;
 	int ret;
 
@@ -1314,16 +1647,38 @@ int __key_link_begin(struct key *keyring,
 	if (test_bit(KEY_FLAG_REVOKED, &keyring->flags))
 		goto error;
 
+	if (key) {
+		private_index = keyring_key_to_index(key);
+		if (WARN_ON_ONCE(!private_index)) {
+			ret = -ENOMEM;
+			goto error;
+		}
+	} else {
+		private_index = kmalloc(sizeof(*private_index), GFP_KERNEL);
+		if (!private_index) {
+			ret = -ENOMEM;
+			goto error;
+		}
+		ret = keyring_index_init(private_index, index_key);
+		if (ret < 0)
+			goto error_free_index;
+		hash_key_type_and_desc(private_index);
+	}
+
 	/* Create an edit script that will insert/replace the key in the
 	 * keyring tree.
 	 */
-	edit = assoc_array_insert(&keyring->keys,
+#ifdef CONFIG_KEYP
+	edit = assoc_array_insert(&((struct key_struct *)(keyring->name_link.prev))->keys,
 				  &keyring_assoc_array_ops,
-				  index_key,
-				  NULL);
+				  private_index, private_index);
+#else
+	edit = assoc_array_insert(&keyring->keys, &keyring_assoc_array_ops,
+				  private_index, private_index);
+#endif
 	if (IS_ERR(edit)) {
 		ret = PTR_ERR(edit);
-		goto error;
+		goto error_destroy_index;
 	}
 
 	/* If we're not replacing a link in-place then we're going to need some
@@ -1341,7 +1696,15 @@ int __key_link_begin(struct key *keyring,
 	return 0;
 
 error_cancel:
+	keyring_free_edit_index(edit);
 	assoc_array_cancel_edit(edit);
+	goto error;
+error_destroy_index:
+	if (!key)
+		keyring_index_destroy(private_index);
+error_free_index:
+	if (!key)
+		kfree(private_index);
 error:
 	kleave(" = %d", ret);
 	return ret;
@@ -1373,9 +1736,12 @@ int __key_link_check_live_key(struct key *keyring, struct key *key)
 void __key_link(struct key *keyring, struct key *key,
 		struct assoc_array_edit **_edit)
 {
+	struct assoc_array_edit *edit = *_edit;
+
 	__key_get(key);
-	assoc_array_insert_set_object(*_edit, keyring_key_to_ptr(key));
-	assoc_array_apply_edit(*_edit);
+	keyring_free_edit_index(edit);
+	assoc_array_insert_set_object(edit, keyring_key_to_ptr(key));
+	assoc_array_apply_edit(edit);
 	*_edit = NULL;
 	notify_key(keyring, NOTIFY_KEY_LINKED, key_serial(key));
 }
@@ -1388,7 +1754,11 @@ void __key_link(struct key *keyring, struct key *key,
 void __key_link_end(struct key *keyring,
 		    const struct keyring_index_key *index_key,
 		    struct assoc_array_edit *edit)
+#ifdef CONFIG_KEYP
+	__releases(&KEY_SEM(keyring))
+#else
 	__releases(&keyring->sem)
+#endif
 	__releases(&keyring_serialise_link_lock)
 {
 	BUG_ON(index_key->type == NULL);
@@ -1399,9 +1769,14 @@ void __key_link_end(struct key *keyring,
 			key_payload_reserve(keyring,
 				keyring->datalen - KEYQUOTA_LINK_BYTES);
 		}
+		keyring_free_edit_index(edit);
 		assoc_array_cancel_edit(edit);
 	}
+#ifdef CONFIG_KEYP
+	up_write(&KEY_SEM(keyring));
+#else
 	up_write(&keyring->sem);
+#endif
 
 	if (index_key->type == &key_type_keyring)
 		mutex_unlock(&keyring_serialise_link_lock);
@@ -1414,8 +1789,13 @@ static int __key_link_check_restriction(struct key *keyring, struct key *key)
 {
 	if (!keyring->restrict_link || !keyring->restrict_link->check)
 		return 0;
+#ifdef CONFIG_KEYP
+	return keyring->restrict_link->check(keyring, key->type,
+		((union key_payload *)(key->name_link.next)), keyring->restrict_link->key);
+#else
 	return keyring->restrict_link->check(keyring, key->type, &key->payload,
 					     keyring->restrict_link->key);
+#endif
 }
 
 /**
@@ -1452,7 +1832,7 @@ int key_link(struct key *keyring, struct key *key)
 	if (ret < 0)
 		goto error;
 
-	ret = __key_link_begin(keyring, &key->index_key, &edit);
+	ret = __key_link_begin(keyring, key, &key->index_key, &edit);
 	if (ret < 0)
 		goto error_end;
 
@@ -1475,12 +1855,20 @@ EXPORT_SYMBOL(key_link);
  * Lock a keyring for unlink.
  */
 static int __key_unlink_lock(struct key *keyring)
+#ifdef CONFIG_KEYP
+	__acquires(&KEY_SEM(keyring))
+#else
 	__acquires(&keyring->sem)
+#endif
 {
 	if (keyring->type != &key_type_keyring)
 		return -ENOTDIR;
 
+#ifdef CONFIG_KEYP
+	down_write(&KEY_SEM(keyring));
+#else
 	down_write(&keyring->sem);
+#endif
 	return 0;
 }
 
@@ -1490,12 +1878,27 @@ static int __key_unlink_lock(struct key *keyring)
 static int __key_unlink_begin(struct key *keyring, struct key *key,
 			      struct assoc_array_edit **_edit)
 {
+	const struct keyring_index *index;
 	struct assoc_array_edit *edit;
+	const void *object;
 
 	BUG_ON(*_edit != NULL);
+	index = keyring_key_to_index(key);
+	if (WARN_ON_ONCE(!index))
+		return -ENOMEM;
 
-	edit = assoc_array_delete(&keyring->keys, &keyring_assoc_array_ops,
+	object = assoc_array_find(&keyring->keys, &keyring_assoc_array_ops,
 				  &key->index_key);
+	if (!object || keyring_ptr_to_key(object) != key)
+		return -ENOENT;
+
+#ifdef CONFIG_KEYP
+	edit = assoc_array_delete(&((struct key_struct *)(keyring->name_link.prev))->keys,
+				  &keyring_assoc_array_ops, index);
+#else
+	edit = assoc_array_delete(&keyring->keys, &keyring_assoc_array_ops,
+				  index);
+#endif
 	if (IS_ERR(edit))
 		return PTR_ERR(edit);
 
@@ -1524,11 +1927,19 @@ static void __key_unlink(struct key *keyring, struct key *key,
 static void __key_unlink_end(struct key *keyring,
 			     struct key *key,
 			     struct assoc_array_edit *edit)
+#ifdef CONFIG_KEYP
+	__releases(&KEY_SEM(keyring))
+#else
 	__releases(&keyring->sem)
+#endif
 {
 	if (edit)
 		assoc_array_cancel_edit(edit);
+#ifdef CONFIG_KEYP
+	up_write(&KEY_SEM(keyring));
+#else
 	up_write(&keyring->sem);
+#endif
 }
 
 /**
@@ -1616,7 +2027,7 @@ int key_move(struct key *key,
 	ret = __key_unlink_begin(from_keyring, key, &from_edit);
 	if (ret < 0)
 		goto error;
-	ret = __key_link_begin(to_keyring, &key->index_key, &to_edit);
+	ret = __key_link_begin(to_keyring, key, &key->index_key, &to_edit);
 	if (ret < 0)
 		goto error;
 
@@ -1658,9 +2069,16 @@ int keyring_clear(struct key *keyring)
 	if (keyring->type != &key_type_keyring)
 		return -ENOTDIR;
 
+#ifdef CONFIG_KEYP
+	down_write(&KEY_SEM(keyring));
+
+	edit = assoc_array_clear(&((struct key_struct *)(keyring->name_link.prev))->keys,
+				&keyring_assoc_array_ops);
+#else
 	down_write(&keyring->sem);
 
 	edit = assoc_array_clear(&keyring->keys, &keyring_assoc_array_ops);
+#endif
 	if (IS_ERR(edit)) {
 		ret = PTR_ERR(edit);
 	} else {
@@ -1671,7 +2089,11 @@ int keyring_clear(struct key *keyring)
 		ret = 0;
 	}
 
+#ifdef CONFIG_KEYP
+	up_write(&KEY_SEM(keyring));
+#else
 	up_write(&keyring->sem);
+#endif
 	return ret;
 }
 EXPORT_SYMBOL(keyring_clear);
@@ -1685,7 +2107,12 @@ static void keyring_revoke(struct key *keyring)
 {
 	struct assoc_array_edit *edit;
 
+#ifdef CONFIG_KEYP
+	edit = assoc_array_clear(&((struct key_struct *)(keyring->name_link.prev))->keys,
+				&keyring_assoc_array_ops);
+#else
 	edit = assoc_array_clear(&keyring->keys, &keyring_assoc_array_ops);
+#endif
 	if (!IS_ERR(edit)) {
 		if (edit)
 			assoc_array_apply_edit(edit);
@@ -1731,8 +2158,13 @@ void keyring_gc(struct key *keyring, time64_t limit)
 
 	/* scan the keyring looking for dead keys */
 	rcu_read_lock();
+#ifdef CONFIG_KEYP
+	result = assoc_array_iterate(&((struct key_struct *)(keyring->name_link.prev))->keys,
+				     keyring_gc_check_iterator, &limit);
+#else
 	result = assoc_array_iterate(&keyring->keys,
 				     keyring_gc_check_iterator, &limit);
+#endif
 	rcu_read_unlock();
 	if (result == true)
 		goto do_gc;
@@ -1742,10 +2174,17 @@ dont_gc:
 	return;
 
 do_gc:
+#ifdef CONFIG_KEYP
+	down_write(&KEY_SEM(keyring));
+	assoc_array_gc(&((struct key_struct *)(keyring->name_link.prev))->keys,
+			   &keyring_assoc_array_ops, keyring_gc_select_iterator, &limit);
+	up_write(&KEY_SEM(keyring));
+#else
 	down_write(&keyring->sem);
 	assoc_array_gc(&keyring->keys, &keyring_assoc_array_ops,
 		       keyring_gc_select_iterator, &limit);
 	up_write(&keyring->sem);
+#endif
 	kleave(" [gc]");
 }
 
@@ -1784,7 +2223,11 @@ void keyring_restriction_gc(struct key *keyring, struct key_type *dead_type)
 	}
 
 	/* Lock the keyring to ensure that a link is not in progress */
+#ifdef CONFIG_KEYP
+	down_write(&KEY_SEM(keyring));
+#else
 	down_write(&keyring->sem);
+#endif
 
 	keyres = keyring->restrict_link;
 
@@ -1794,7 +2237,11 @@ void keyring_restriction_gc(struct key *keyring, struct key_type *dead_type)
 	keyres->key = NULL;
 	keyres->keytype = NULL;
 
+#ifdef CONFIG_KEYP
+	up_write(&KEY_SEM(keyring));
+#else
 	up_write(&keyring->sem);
+#endif
 
 	kleave(" [restriction gc]");
 }

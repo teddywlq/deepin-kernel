@@ -10,7 +10,19 @@
  * shared outside of the drivers/base/ directory.
  *
  */
+#include <linux/device.h>
 #include <linux/notifier.h>
+
+static inline bool device_need_parent_lock(const struct device *dev)
+{
+	const struct bus_type *bus = dev->bus;
+
+	if (!bus)
+		return false;
+	if (bus->need_parent_lock_for_dev)
+		return bus->need_parent_lock_for_dev(dev);
+	return bus->need_parent_lock;
+}
 
 /**
  * struct subsys_private - structure to hold the private to the driver core portions of the bus_type/class structure.
@@ -150,6 +162,7 @@ struct kobject *virtual_device_parent(struct device *dev);
 
 int bus_add_device(struct device *dev);
 void bus_probe_device(struct device *dev);
+void bus_probe_device_deferred(struct device *dev);
 void bus_remove_device(struct device *dev);
 void bus_notify(struct device *dev, enum bus_notifier_event value);
 bool bus_is_registered(const struct bus_type *bus);

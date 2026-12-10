@@ -29,6 +29,12 @@ obj-$(CONFIG_ACPI) += physical_location.o
 
 obj-y			+= test/
 
+obj-$(CONFIG_DINGHAI_AUXILIARY) += dinghai10e_auxiliary.o
+dinghai10e_auxiliary-y += en_auxiliary.o
+# $(CWD) is not defined by kbuild and would point at the object tree in
+# out-of-tree (make O=...) builds; use $(srctree) instead.
+subdir-ccflags-y += -I$(srctree)/include
+
 ccflags-$(CONFIG_DEBUG_DRIVER) := -DDEBUG
 
 # define_trace.h needs to know how to find our header

@@ -1823,14 +1823,27 @@ enum netdev_stat_type {
 	NETDEV_PCPU_STAT_DSTATS, /* struct pcpu_dstats */
 };
 
-enum netdev_reg_state {
-	NETREG_UNINITIALIZED = 0,
-	NETREG_REGISTERED,	/* completed register_netdevice */
-	NETREG_UNREGISTERING,	/* called unregister_netdevice */
-	NETREG_UNREGISTERED,	/* completed unregister todo */
-	NETREG_RELEASED,	/* called free_netdev */
-	NETREG_DUMMY,		/* dummy device for NAPI poll */
-};
+#define NETDEV_KABI_REG_STATE_ENUM_DEF					\
+	enum netdev_reg_state {						\
+		NETREG_UNINITIALIZED = 0,				\
+		NETREG_REGISTERED,	/* completed register_netdevice */	\
+		NETREG_UNREGISTERING,	/* called unregister_netdevice */	\
+		NETREG_UNREGISTERED,	/* completed unregister todo */	\
+		NETREG_RELEASED,	/* called free_netdev */		\
+		NETREG_DUMMY,		/* dummy device for NAPI poll */	\
+	};
+
+DEEPIN_KABI_BROKEN_INSERT_BLOCK(NETDEV_KABI_REG_STATE_ENUM_DEF)
+
+#define NETDEV_KABI_REG_STATE_ENUM_FIELD				\
+	enum {								\
+		NETREG_UNINITIALIZED = 0,				\
+		NETREG_REGISTERED,					\
+		NETREG_UNREGISTERING,					\
+		NETREG_UNREGISTERED,					\
+		NETREG_RELEASED,					\
+		NETREG_DUMMY,						\
+	} reg_state:8
 
 /**
  *	struct net_device - The DEVICE structure.
@@ -2005,6 +2018,8 @@ enum netdev_reg_state {
  *	@qdisc_hash:		qdisc hash table
  *	@watchdog_timeo:	Represents the timeout that is used by
  *				the watchdog (see dev_watchdog())
+ *	@watchdog_lock:		protect watchdog_ref_held
+ *	@watchdog_ref_held:	True if the watchdog device ref is taken.
  *	@watchdog_timer:	List of timers
  *
  *	@proto_down_reason:	reason a netdev interface is held down
@@ -2390,7 +2405,8 @@ struct net_device {
 
 	struct list_head	link_watch_list;
 
-	u8 reg_state;
+	DEEPIN_KABI_BROKEN_REPLACE(NETDEV_KABI_REG_STATE_ENUM_FIELD,
+				   u8 reg_state)
 
 	bool dismantle;
 
@@ -2467,6 +2483,11 @@ struct net_device {
 	/* protected by rtnl_lock */
 	struct bpf_xdp_entity	xdp_state[__MAX_XDP_MODE];
 
+#ifdef CONFIG_XDP_SOCKETS
+	/** @xsk_pools: assigned AF_XDP pools, ops protected */
+	struct hlist_head	xsk_pools;
+#endif
+
 	u8 dev_addr_shadow[MAX_ADDR_LEN];
 	netdevice_tracker	linkwatch_dev_tracker;
 	netdevice_tracker	watchdog_dev_tracker;
@@ -2474,8 +2495,8 @@ struct net_device {
 	struct rtnl_hw_stats64	*offload_xstats_l3;
 
 	struct devlink_port	*devlink_port;
-	DEEPIN_KABI_RESERVE(1)
-	DEEPIN_KABI_RESERVE(2)
+	DEEPIN_KABI_USE(1, spinlock_t watchdog_lock)
+	DEEPIN_KABI_USE(2, bool watchdog_ref_held)
 	DEEPIN_KABI_RESERVE(3)
 	DEEPIN_KABI_RESERVE(4)
 	DEEPIN_KABI_RESERVE(5)
@@ -2483,6 +2504,10 @@ struct net_device {
 	DEEPIN_KABI_RESERVE(7)
 	DEEPIN_KABI_RESERVE(8)
 };
+
+#undef NETDEV_KABI_REG_STATE_ENUM_DEF
+#undef NETDEV_KABI_REG_STATE_ENUM_FIELD
+
 #define to_net_dev(d) container_of(d, struct net_device, dev)
 
 /*
@@ -4092,12 +4117,13 @@ int dev_change_flags(struct net_device *dev, unsigned int flags,
 int dev_set_alias(struct net_device *, const char *, size_t);
 int dev_get_alias(const struct net_device *, char *, size_t);
 int __dev_change_net_namespace(struct net_device *dev, struct net *net,
-			       const char *pat, int new_ifindex);
+			       const char *pat, int new_ifindex,
+			       struct netlink_ext_ack *extack);
 static inline
 int dev_change_net_namespace(struct net_device *dev, struct net *net,
 			     const char *pat)
 {
-	return __dev_change_net_namespace(dev, net, pat, 0);
+	return __dev_change_net_namespace(dev, net, pat, 0, NULL);
 }
 int __dev_set_mtu(struct net_device *, int);
 int dev_set_mtu(struct net_device *, int);
